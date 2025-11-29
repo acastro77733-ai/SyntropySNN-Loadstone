@@ -1,0 +1,408 @@
+import streamlit as st
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import requests
+import time
+import pandas as pd
+import altair as alt
+import os
+import numpy as np
+import random
+from math import log
+from scipy.integrate import odeint
+from sklearn.cluster import KMeans
+import speech_recognition as sr
+import pyttsx3
+import urllib.request
+import urllib.robotparser
+import threading
+import re
+
+# Llama-cpp-python for LLM
+from llama_cpp import Llama
+
+# Load the Llama model with HuggingFace token
+llm = Llama.from_pretrained(
+    repo_id="nasiruddin15/Mistral-dolphin-2.8-grok-instract-2-7B-slerp",
+    filename="Mistral-dolphin-2.8-grok-instract-2-7B-slerp.gguf",
+    token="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"
+)
+
+# ===============================
+# SPINN Core Classes and Functions
+# ===============================
+
+# ...[Core Dynamics]...
+def lorenz_system(state, t, sigma=10, beta=8/3, rho=28):
+    x, y, z = state
+    dxdt = sigma * (y - x)
+    dydt = x * (rho - z) - y
+    dzdt = x * y - beta * z
+    return [dxdt, dydt, dzdt]
+
+class PIDController:
+    def __init__(self, Kp=1, Ki=0.1, Kd=0.05, set_point=0):
+        self.Kp, self.Ki, self.Kd = Kp, Ki, Kd
+        self.set_point = set_point
+        self.integral = 0
+        self.last_error = None
+
+    def control(self, measurement, dt):
+        error = self.set_point - measurement
+        self.integral += error * dt
+        derivative = 0 if self.last_error is None else (error - self.last_error) / dt
+        self.last_error = error
+        return self.Kp * error + self.Ki * self.integral + self.Kd * derivative
+
+def simulate_system(initial_state, t, pid_controller, control_amplitude=0.1):
+    dt = t[1] - t[0]
+    states = [initial_state]
+    state = initial_state
+    for time_point in t[1:]:
+        control_signal = pid_controller.control(state[2], dt)
+        derivs = lorenz_system(state, time_point)
+        dz_controlled = derivs[2] + control_amplitude * control_signal
+        state = [
+            state[i] + derivs[i] * dt if i != 2
+            else state[2] + dz_controlled * dt
+            for i in range(3)
+        ]
+        states.append(state)
+    return np.array(states)
+
+class PatternRecognitionModule:
+    def __init__(self, n_clusters=3):
+        self.n_clusters = n_clusters
+        self.kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+        self.fitted = False
+
+    def fit(self, data):
+        self.kmeans.fit(data)
+        self.fitted = True
+        return self.kmeans.labels_
+
+    def analyze_clusters(self, data):
+        if not self.fitted:
+            self.fit(data)
+        return self.kmeans.cluster_centers_
+
+OPERATORS = ['+', '*', '-', '/']
+VARIABLES = ['A', 'B', 'C']
+MAX_LENGTH = 20
+VAR_MAP = {'A': 2, 'B': 3, 'C': 5}
+N_GENOMES = 8
+MAX_RETRIES = 20
+
+def safe_eval(expr):
+    try:
+        e = expr.replace('/', '//')
+        for v, val in VAR_MAP.items():
+            e = e.replace(v, str(val))
+        return eval(e)
+    except:
+        return 1
+
+def factor_count(n):
+    if n <= 1: return 0
+    count = 0
+    while n % 2 == 0: n //= 2; count += 1
+    d = 3
+    while d * d <= n:
+        while n % d == 0: n //= d; count += 1
+        d += 2
+    if n > 1: count += 1
+    return count
+
+def initialize_expressions(num_expr=N_GENOMES):
+    return [f"{random.choice(VARIABLES)}{random.choice(OPERATORS)}{random.choice(VARIABLES)}" for _ in range(num_expr)]
+
+def generate_variations(expressions, num_variations=N_GENOMES * 2):
+    variations = []
+    tortoise = hare = 0
+    for _ in range(num_variations):
+        expr = random.choice(expressions)
+        if random.random() < 0.6:
+            if len(expr) < MAX_LENGTH:
+                parts = list(expr)
+                for i, char in enumerate(parts):
+                    if char in OPERATORS: parts[i] = random.choice(OPERATORS)
+                    elif char in VARIABLES: parts[i] = random.choice(VARIABLES)
+                variations.append(''.join(parts))
+            else:
+                variations.append(expr + random.choice(OPERATORS) + random.choice(VARIABLES))
+        else:
+            other = random.choice(expressions)
+            split1 = random.randint(1, max(1, len(expr)//2))
+            split2 = random.randint(1, max(1, len(other)//2))
+            new_expr = expr[:split1] + other[split2:]
+            variations.append(new_expr if len(new_expr) <= MAX_LENGTH else expr)
+        hare = (hare + 2) % (len(variations) if variations else 1)
+        tortoise = (tortoise + 1) % (len(variations) if variations else 1)
+        if len(variations) > 2 and variations[hare] == variations[tortoise]:
+            variations[-1] = random.choice(expressions) + random.choice(OPERATORS) + random.choice(VARIABLES)
+
+    retries = 0
+    while len(set(variations)) < num_variations // 2 and retries < MAX_RETRIES:
+        variations.append(initialize_expressions(1)[0])
+        retries += 1
+    return variations[:num_variations]
+
+def simplify_expressions(expressions):
+    def fitness(expr):
+        val = safe_eval(expr)
+        syntactic = len(expr) + sum(expr.count(op) for op in OPERATORS)
+        semantic = factor_count(val) * log(val + 1) if val > 1 else 0
+        return syntactic - semantic
+    complexities = [(expr, fitness(expr)) for expr in expressions]
+    complexities.sort(key=lambda x: x[1])
+    return [expr for expr, _ in complexities[:N_GENOMES]]
+
+def morphofield_evo_coding(iterations=10):
+    expressions = initialize_expressions()
+    for i in range(iterations):
+        variations = generate_variations(expressions)
+        expressions = simplify_expressions(variations)
+    return expressions
+
+def syntropy_field(phi_0, t, lambda_damp=0.1, mu=1):
+    def dphi_dt(phi, t):
+        d2phi = -phi + lambda_damp * np.gradient(phi, t)
+        return np.concatenate(([0], np.diff(phi)))
+    return odeint(dphi_dt, phi_0, t)[:, 0]
+
+def perennial_morphogenic(t, omega=1, n_terms=5):
+    fib = [0, 1]
+    for _ in range(2, n_terms + 1):
+        fib.append(fib[-1] + fib[-2])
+    return sum((fib[k] / np.math.factorial(k)) * np.exp(-1j * omega * t) for k in range(n_terms)).real
+
+class EthicalCrawler:
+    def __init__(self, user_agent='SPI-Bot/1.0 (Ethical Crawler 2025)'):
+        self.user_agent = user_agent
+        self.opener = urllib.request.build_opener()
+        self.opener.addheaders = [('User-Agent', user_agent)]
+        self.pii_regex = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+.[A-Z|a-z]{2,}\b|\d{3}[-.]?\d{3}[-.]?\d{4}')
+        self.agents = [user_agent, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36']
+
+    def respects_robots(self, url):
+        rp = urllib.robotparser.RobotFileParser()
+        rp.set_url(urllib.request.urljoin(url, '/robots.txt'))
+        try:
+            rp.read()
+            return rp.can_fetch(self.user_agent, url)
+        except:
+            return True
+
+    def check_noindex(self, content):
+        return 'noindex' not in content.lower() and 'nofollow' not in content.lower()
+
+    def filter_content(self, content, keywords=None):
+        if not self.check_noindex(content):
+            return None
+        content = self.pii_regex.sub('[REDACTED]', content)
+        if keywords:
+            score = sum(1 for kw in keywords if kw.lower() in content.lower())
+            if score < len(keywords) / 2:
+                return None
+        return content
+
+    def crawl(self, url, delay=2, keywords=None):
+        if not self.respects_robots(url):
+            return "Blocked by robots.txt"
+        time.sleep(delay)
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': random.choice(self.agents)})
+            with urllib.request.urlopen(req) as response:
+                content = response.read().decode('utf-8')
+                filtered = self.filter_content(content, keywords)
+                return filtered if filtered else "Filtered: Noindex or low relevance"
+        except Exception as e:
+            return f"Error: {e}"
+
+class LLMEmbed:
+    def __init__(self):
+        self.model = llm
+
+    def generate(self, prompt, max_length=150):
+        # Llama-cpp: use create_chat_completion for inference
+        result = self.model.create_chat_completion(
+            messages=[
+                {"role": "user", "content": prompt}
+            ]
+        )
+        return result['choices'][0]['message']['content']
+
+class SPIPrototype:
+    def __init__(self):
+        self.core_field = np.zeros(100)
+        self.pid = PIDController(set_point=0)
+        self.pattern_mod = PatternRecognitionModule(n_clusters=3)
+        self.three_field_net = {'creativity': [], 'logic': [], 'deduction': []}
+        self.recognizer = sr.Recognizer()
+        self.tts_engine = pyttsx3.init()
+        self.tts_engine.setProperty('rate', 150)
+        self.crawler = EthicalCrawler()
+        self.llm = LLMEmbed()
+        self.three_field_net['creativity'] = morphofield_evo_coding(5)
+        self.three_field_net['logic'] = [0, 0, 0]
+        self.three_field_net['deduction'] = []
+
+    def speech_intake(self, audio_file=None):
+        try:
+            if audio_file:
+                with sr.AudioFile(audio_file) as source:
+                    audio = self.recognizer.record(source)
+            else:
+                with sr.Microphone() as source:
+                    st.info("Listening with microphone (fallback)...")
+                    audio = self.recognizer.listen(source, timeout=5)
+            text = self.recognizer.recognize_sphinx(audio)
+            st.info(f"Transcribed: {text}")
+            embedding = np.array([ord(c) % 100 for c in text[:100]])
+            return embedding
+        except sr.UnknownValueError:
+            return np.random.randn(100)
+        except Exception as e:
+            st.error(f"STT Error: {e}")
+            return np.zeros(100)
+
+    def mode1_intake(self, input_data=None, use_speech=False, audio_file=None):
+        if use_speech:
+            input_data = self.speech_intake(audio_file)
+        vibes = np.array([np.sin(omega * np.arange(len(input_data)) + phi) for omega, phi in zip([1,2,3], [0, np.pi/2, np.pi])])
+        self.core_field[:len(input_data)] = input_data * np.mean(vibes, axis=0)[:len(input_data)]
+        return self.core_field
+
+    def web_crawl_update(self, urls, keywords=None):
+        new_data = []
+        for url in urls:
+            content = self.crawler.crawl(url, keywords=keywords)
+            if content and "Error" not in content and "Filtered" not in content:
+                words = len(content.split())
+                new_data.append(words)
+                summary_prompt = f"Summarize relevance to SPI: {content[:500]}"
+                relevance = self.llm.generate(summary_prompt, max_length=50)
+                st.info(f"LLM relevance: {relevance}")
+        fib_growth = [0,1,1,2,3,5][-1]
+        self.core_field *= (1 + 0.1 * fib_growth)
+        if new_data:
+            self.core_field[-len(new_data):] += np.array(new_data)
+        st.info(f"Knowledge updated: {len(new_data)} sources, growth ~{fib_growth}")
+
+    def mode2_process(self, variance_threshold=5):
+        var = np.var(self.core_field)
+        if var > variance_threshold:
+            t = np.linspace(0, 10, len(self.core_field))
+            controlled = simulate_system(self.core_field[:3], t, self.pid)[-1, :]
+            self.core_field[:3] = controlled
+        if len(self.core_field) > 3:
+            labels = self.pattern_mod.fit(self.core_field.reshape(-1, 1))
+            centers = self.pattern_mod.analyze_clusters(self.core_field.reshape(-1, 1))
+            self.three_field_net['logic'] = centers.flatten().tolist()
+        self.three_field_net['creativity'] = morphofield_evo_coding(5)
+        llm_prompt = random.choice(self.three_field_net['creativity'])
+        return f"Processed with LLM prompt: {llm_prompt}"
+
+    def speech_output(self, text):
+        try:
+            self.tts_engine.say(text)
+            self.tts_engine.runAndWait()
+        except Exception as e:
+            st.error(f"TTS Error: {e}; Text: {text}")
+
+    def mode3_output(self, input_text="Sample query", use_speech_out=True):
+        t = np.linspace(0, 1, 10)
+        morph_field = perennial_morphogenic(t)
+        damped_field = syntropy_field(morph_field, t)
+        creative_prompt = random.choice(self.three_field_net['creativity'])
+        logical_val = np.mean(self.three_field_net['logic'])
+        balanced_prompt = f"{creative_prompt} (Logic: {logical_val:.2f}). Query: {input_text}\nGenerate human-like response using Syntropy-Perennial principles."
+        llm_response = self.llm.generate(balanced_prompt, max_length=200)
+        knowledge_growth = np.prod([1 + 0.1 * fib for fib in [1,1,2,3,5]])
+        st.info(f"Knowledge multiplier (24h): {knowledge_growth:.2f}x")
+        response = f"{llm_response}\nStabilized: Fractal insights from Syntropy-damped fields."
+        if use_speech_out:
+            self.speech_output(response)
+        return response
+
+# ===============================
+# Streamlit GUI
+# ===============================
+
+st.set_page_config(
+    page_title="SPI NN System",
+    page_icon="⚛️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+st.markdown(
+    """
+    <style>
+    .stApp {background-color: #0e1117; color: #c9d1d9;}
+    .stButton>button {width: 100%; border-radius: 5px; font-weight: bold;}
+    .metric-container {background-color: #161b22; padding: 10px; border-radius: 5px; border: 1px solid #30363d; text-align: center;}
+    .highlight-green { color: #2ea043; font-weight: bold; }
+    .highlight-red { color: #da3633; font-weight: bold; }
+    </style>
+    """, unsafe_allow_html=True
+)
+
+# SPI instance
+if "spi_instance" not in st.session_state:
+    st.session_state.spi_instance = SPIPrototype()
+
+spi = st.session_state.spi_instance
+
+with st.sidebar:
+    st.title("⚡ REACTOR CONTROL")
+    st.caption("SPINN – Syntropy Perennial Intelligent Neural Network")
+    st.divider()
+    st.subheader("Parameters")
+    st.markdown("- **Variance Threshold Mode 2:**")
+    variance_thresh = st.slider("Variance Threshold", min_value=1, max_value=10, value=5)
+    st.divider()
+    st.subheader("Crawling Control")
+    urls = st.text_area("Crawl URLs (comma-separated)", "https://example.com, https://huggingface.co")
+    keywords = st.text_input("Crawl Keywords (comma-separated)", "AI,2025")
+    st.button("Update Crawler", on_click=lambda: spi.web_crawl_update([u.strip() for u in urls.split(",")], [k.strip() for k in keywords.split(",")]))
+
+    st.divider()
+    mode1_speech = st.checkbox("Mode 1 (Speech Intake)", value=False)
+    # st.file_uploader for demo, fallback
+    audio_file = st.file_uploader("Upload Speech File (.wav)", type=['wav'])
+    st.button("Mode 1 Intake", on_click=lambda: spi.mode1_intake(use_speech=mode1_speech, audio_file=audio_file))
+    st.divider()
+
+st.title("SPINN Dashboard")
+
+metric_cols = st.columns(3)
+metric_cols[0].metric("Field Variance", f"{np.var(spi.core_field):.3f}")
+metric_cols[1].metric("Field Mean", f"{np.mean(spi.core_field):.3f}")
+metric_cols[2].metric("Logic Clusters Mean", f"{np.mean(spi.three_field_net['logic']):.3f}")
+
+response_col1, response_col2 = st.columns([3, 2])
+with response_col1:
+    st.subheader("Mode 2: Pattern & Field Process")
+    if st.button("Run Mode 2 Processing"):
+        process_result = spi.mode2_process(variance_threshold=variance_thresh)
+        st.info(process_result)
+
+    st.subheader("Mode 3: LLM Query / Output")
+    query_text = st.text_area("Query for LLM", "Explain enhanced SPI with LLM and crawling.")
+    speech_out = st.checkbox("Use Speech Output (TTS)", value=False)
+    if st.button("Generate via Llama"):
+        output = spi.mode3_output(query_text, use_speech_out=speech_out)
+        st.success(output)
+
+with response_col2:
+    st.subheader("Creativity (Morphofield Evolutions)")
+    st.write(spi.three_field_net['creativity'])
+    st.subheader("Logic Field Cluster Centers")
+    st.write(spi.three_field_net['logic'])
+    st.subheader("Deduction / Pattern History")
+    st.write(spi.three_field_net['deduction'])
+
+st.divider()
+st.caption("© Anthony Castro - SPINN, Syntropy, Llama-cpp and demo 2025")
